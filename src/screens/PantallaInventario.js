@@ -1,7 +1,10 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { View, Text, TextInput, Pressable, FlatList, StyleSheet, ScrollView, Platform, useWindowDimensions } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import AsistenteIA from '../components/AsistenteIA';
+import AsistenteIAImport from '../components/AsistenteIA';
+import { useAgitar } from '../components/useAgitar';
+// Soporta export default o named (evita "Element type is invalid ... undefined")
+const AsistenteIA = AsistenteIAImport?.default || AsistenteIAImport?.AsistenteIA || AsistenteIAImport;
 
 const STORAGE_KEY = '@inventario_equipos_web';
 const STORAGE_VERSION_KEY = '@inventario_equipos_web_version';
@@ -431,6 +434,8 @@ export function PantallaInventario() {
   return <PantallaAdaptativa />;
 }
 
+export default PantallaInventario;
+
 
 function PantallaAdaptativa() {
   const { width, height } = useWindowDimensions();
@@ -444,6 +449,13 @@ function PantallaAdaptativa() {
   const [idEditando, setIdEditando] = useState(null);
   const [idPendienteEliminar, setIdPendienteEliminar] = useState(null);
   const [mostrarIA, setMostrarIA] = useState(false);
+  // true mientras el formulario contiene un borrador preparado por el asistente (aún sin guardar)
+  const [borradorIA, setBorradorIA] = useState(false);
+  // Equipo elegido para eliminarlo agitando el celular
+  const [idSeleccionado, setIdSeleccionado] = useState(null);
+  const [eliminarPorAgitar, setEliminarPorAgitar] = useState(false);
+  // true mientras se pide confirmar que se vacíe el formulario (gesto de agitar)
+  const [confirmarVaciar, setConfirmarVaciar] = useState(false);
 
   const [errores, setErrores] = useState({});
   const [aviso, setAviso] = useState(null);
@@ -484,7 +496,7 @@ function PantallaAdaptativa() {
     };
   }, []);
 
-  
+
   const guardarEnStorage = async (nuevaLista) => {
     try {
       await guardarEquipos(nuevaLista);
@@ -516,12 +528,14 @@ function PantallaAdaptativa() {
     return Object.keys(nuevosErrores).length === 0;
   };
 
+  // Devuelve { ok, codigo?, nombre?, mensaje? } para que el asistente pueda confirmar el resultado.
   const guardarOActualizarEquipo = async () => {
     if (!validarFormulario()) {
       mostrarAviso('error', 'Revisa los campos marcados en rojo.');
-      return;
+      return { ok: false, mensaje: 'Revisa los campos marcados en rojo del formulario.' };
     }
 
+    let resultado;
     if (idEditando !== null) {
       const codigoEditado = equipoEnEdicion?.codigo || 'Equipo';
       const ubicacionActualizada = ubicacion.trim();
@@ -532,9 +546,10 @@ function PantallaAdaptativa() {
         return item;
       });
       const ok = await guardarEnStorage(nuevaLista);
-      if (!ok) return;
+      if (!ok) return { ok: false, mensaje: 'No se pudo guardar en el almacenamiento local.' };
       setIdEditando(null);
       mostrarAviso('ok', `${codigoEditado} actualizado. Nueva ubicación: ${ubicacionActualizada}.`);
+      resultado = { ok: true, codigo: codigoEditado, nombre: nombre.trim() };
     } else {
       const nuevo = {
         id: String(Date.now()),
@@ -548,10 +563,16 @@ function PantallaAdaptativa() {
       };
       const nuevaLista = [nuevo, ...equipos];
       const ok = await guardarEnStorage(nuevaLista);
-      if (!ok) return;
-      if (ok) mostrarAviso('ok', `Equipo ${nuevo.codigo} guardado.`);
+      if (!ok) return { ok: false, mensaje: 'No se pudo guardar en el almacenamiento local.' };
+      mostrarAviso('ok', `Equipo ${nuevo.codigo} guardado.`);
+      resultado = { ok: true, codigo: nuevo.codigo, nombre: nuevo.nombre };
 
-      setTimeout(() => nombreRef.current?.focus(), 0);
+      // La tarjeta nueva queda de primera: llevar la lista al inicio para verla.
+      desplazamientoListaRef.current = 0;
+      setTimeout(() => {
+        listaInventarioRef.current?.scrollToOffset({ offset: 0, animated: true });
+        nombreRef.current?.focus();
+      }, 0);
     }
 
     setNombre('');
@@ -559,6 +580,27 @@ function PantallaAdaptativa() {
     setPrecio('');
     setCaracteristicas('');
     setErrores({});
+    setBorradorIA(false);
+    setConfirmarVaciar(false);
+    return resultado;
+  };
+
+  const prefillFromAsistente = ({ nombre: n, ubicacion: u, precio: p, caracteristicas: c }) => {
+    setIdEditando(null);
+    setIdPendienteEliminar(null);
+    setEliminarPorAgitar(false);
+    setNombre(n || '');
+    setUbicacion(u || '');
+    setPrecio(p != null && p !== '' ? String(p) : '');
+    setCaracteristicas(c || '');
+    setErrores({});
+    setBorradorIA(false);
+    setMostrarIA(true);
+    mostrarAviso('ok', 'Formulario rellenado por el asistente (incluidas características). Revisa y pulsa Guardar para confirmar.');
+    setTimeout(() => {
+      listaInventarioRef.current?.scrollToOffset({ offset: 0, animated: true });
+      nombreRef.current?.focus();
+    }, 50);
   };
 
   const iniciarEdicion = (item) => {
@@ -568,6 +610,8 @@ function PantallaAdaptativa() {
     setCaracteristicas(item.caracteristicas || '');
     setIdEditando(item.id);
     setIdPendienteEliminar(null);
+    setBorradorIA(false);
+    setConfirmarVaciar(false);
     setErrores({});
     setTimeout(() => {
       listaInventarioRef.current?.scrollToOffset({ offset: 0, animated: true });
@@ -581,16 +625,159 @@ function PantallaAdaptativa() {
     setPrecio('');
     setCaracteristicas('');
     setIdEditando(null);
+    setBorradorIA(false);
     setErrores({});
   };
 
+  /* ---------- Puente con el asistente: registrar por orden ---------- */
+
+  // Rellena el formulario con los datos de la orden. NO guarda nada.
+  const prepararRegistroDesdeAsistente = ({ nombre: nombreOrden, ubicacion: ubicacionOrden, precio: precioOrden }) => {
+    if (idEditando !== null) {
+      return { ok: false, mensaje: 'Hay un equipo en edición. Termina o cancela la edición antes de registrar uno nuevo con el asistente.' };
+    }
+    setIdPendienteEliminar(null);
+    setNombre(nombreOrden || '');
+    setUbicacion(ubicacionOrden || '');
+    setPrecio(precioOrden == null ? '' : String(precioOrden));
+    setCaracteristicas('');
+    setErrores({});
+    setBusqueda('');
+    setFiltro('Todos');
+    setBorradorIA(true);
+    desplazamientoListaRef.current = 0;
+    setTimeout(() => listaInventarioRef.current?.scrollToOffset({ offset: 0, animated: true }), 0);
+    return { ok: true };
+  };
+
+  // Guarda lo que hay en el formulario (solo se llama cuando el usuario confirma).
+  const confirmarRegistroDesdeAsistente = async () => {
+    if (idEditando !== null) {
+      return { ok: false, mensaje: 'Hay un equipo en edición; no se registró uno nuevo.' };
+    }
+    return guardarOActualizarEquipo();
+  };
+
+  // Guarda directo desde voz/texto del asistente (sin pasar por el formulario).
+  const registrarDirectoDesdeAsistente = async ({
+    nombre: nombreOrden = '',
+    ubicacion: ubicacionOrden = '',
+    precio: precioOrden = null,
+    caracteristicas: caracteristicasOrden = '',
+  } = {}) => {
+    if (idEditando !== null) {
+      return { ok: false, mensaje: 'Hay un equipo en edición. Cancélalo antes de registrar uno nuevo.' };
+    }
+    const nombreLimpio = String(nombreOrden || '').trim();
+    const ubicacionLimpia = String(ubicacionOrden || '').trim();
+    if (!nombreLimpio || !ubicacionLimpia) {
+      return { ok: false, mensaje: 'Faltan nombre o ubicación para guardar.' };
+    }
+    let precioNum = null;
+    if (precioOrden != null && precioOrden !== '') {
+      const n = Number(String(precioOrden).replace(/\./g, '').replace(',', '.'));
+      if (Number.isFinite(n) && n >= 0) precioNum = n;
+    }
+    const nuevo = {
+      id: String(Date.now()),
+      codigo: siguienteCodigo(equipos),
+      nombre: nombreLimpio,
+      ubicacion: ubicacionLimpia,
+      estado: 'Operativo',
+      precio: precioNum,
+      precioTipo: precioNum != null ? 'registrado' : null,
+      caracteristicas: String(caracteristicasOrden || '').trim(),
+    };
+    const nuevaLista = [nuevo, ...equipos];
+    const ok = await guardarEnStorage(nuevaLista);
+    if (!ok) return { ok: false, mensaje: 'No se pudo guardar en el almacenamiento local.' };
+
+    setNombre('');
+    setUbicacion('');
+    setPrecio('');
+    setCaracteristicas('');
+    setErrores({});
+    setBorradorIA(false);
+    setIdPendienteEliminar(null);
+    setBusqueda('');
+    setFiltro('Todos');
+    mostrarAviso('ok', `Equipo ${nuevo.codigo} guardado por el asistente.`);
+    desplazamientoListaRef.current = 0;
+    setTimeout(() => {
+      listaInventarioRef.current?.scrollToOffset({ offset: 0, animated: true });
+    }, 0);
+    return { ok: true, codigo: nuevo.codigo, nombre: nuevo.nombre };
+  };
+
+  const cancelarRegistroDesdeAsistente = (habiaFormulario = true) => {
+    if (!habiaFormulario || idEditando !== null) return;
+    setNombre('');
+    setUbicacion('');
+    setPrecio('');
+    setCaracteristicas('');
+    setErrores({});
+    setBorradorIA(false);
+  };
+
   const solicitarEliminarEquipo = (idTarget) => {
+    setEliminarPorAgitar(false);
     setIdPendienteEliminar(idTarget);
   };
+
+  const alternarSeleccion = (idTarget) => {
+    setIdPendienteEliminar(null);
+    setEliminarPorAgitar(false);
+    setIdSeleccionado((actual) => (String(actual) === String(idTarget) ? null : idTarget));
+  };
+
+  // Agitar (o pulsar "Simular agitar") con un equipo seleccionado: pide confirmar la eliminación.
+  // Nunca elimina directamente: la confirmación sigue siendo obligatoria.
+  const agitarParaEliminar = () => {
+    if (idSeleccionado === null || idEditando !== null) return;
+    const objetivo = equipos.find((item) => String(item.id) === String(idSeleccionado));
+    if (!objetivo) return;
+    setEliminarPorAgitar(true);
+    setIdPendienteEliminar(objetivo.id);
+    mostrarAviso('ok', `Agitaste el celular: confirma si quieres eliminar ${objetivo.codigo}.`);
+  };
+
+  const formularioTieneDatos = [nombre, ubicacion, precio, caracteristicas].some((valor) => String(valor).trim() !== '');
+
+  // Agitar sin equipo seleccionado: vaciar el formulario de "Registrar nuevo equipo".
+  // Si ya había algo escrito, pide confirmar antes de borrarlo.
+  const agitarParaVaciar = () => {
+    if (idEditando !== null) return;
+    if (!formularioTieneDatos) {
+      mostrarAviso('ok', 'El formulario ya está vacío.');
+      return;
+    }
+    setConfirmarVaciar(true);
+  };
+
+  const vaciarFormulario = () => {
+    setNombre('');
+    setUbicacion('');
+    setPrecio('');
+    setCaracteristicas('');
+    setErrores({});
+    setBorradorIA(false);
+    setConfirmarVaciar(false);
+    mostrarAviso('ok', 'Formulario vaciado.');
+    setTimeout(() => nombreRef.current?.focus(), 0);
+  };
+
+  // Un solo gesto, dos usos: con equipo seleccionado elimina (con confirmación); sin selección vacía el formulario.
+  const manejarAgitar = () => {
+    if (idEditando !== null) return;
+    if (idSeleccionado !== null) agitarParaEliminar();
+    else agitarParaVaciar();
+  };
+  useAgitar(manejarAgitar, { activo: idEditando === null });
 
   const cancelarEliminacion = () => {
     const equipoConservado = equipos.find((item) => String(item.id) === String(idPendienteEliminar));
     setIdPendienteEliminar(null);
+    setEliminarPorAgitar(false);
     if (equipoConservado) mostrarAviso('ok', `${equipoConservado.codigo} se conservó en el inventario.`);
   };
 
@@ -599,6 +786,8 @@ function PantallaAdaptativa() {
     const nuevaLista = equipos.filter((item) => String(item.id) !== String(idTarget));
     const ok = await guardarEnStorage(nuevaLista);
     setIdPendienteEliminar(null);
+    setEliminarPorAgitar(false);
+    if (String(idSeleccionado) === String(idTarget)) setIdSeleccionado(null);
     if (String(idEditando) === String(idTarget)) {
       cancelarEdicion();
     }
@@ -606,6 +795,7 @@ function PantallaAdaptativa() {
   };
 
   const equipoEnEdicion = equipos.find((item) => String(item.id) === String(idEditando));
+  const equipoSeleccionado = equipos.find((item) => String(item.id) === String(idSeleccionado));
 
   const terminoBusqueda = busqueda.trim().normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLocaleLowerCase('es');
   const equiposFiltrados = equipos.filter((item) => {
@@ -647,8 +837,42 @@ function PantallaAdaptativa() {
           )}
         </View>
       </View>
+      {equipoSeleccionado ? (
+        <View testID="panel-agitar" style={styles.shakeCard}>
+          <Text style={styles.shakeLabel}>EQUIPO SELECCIONADO</Text>
+          <Text style={styles.shakeName}>{equipoSeleccionado.codigo} · {equipoSeleccionado.nombre}</Text>
+          {eliminarPorAgitar && String(idPendienteEliminar) === String(equipoSeleccionado.id) ? (
+            <View accessibilityRole="alert" accessibilityLiveRegion="polite">
+              <Text style={styles.confirmacionTitulo}>¿Eliminar este equipo?</Text>
+              <Text style={styles.confirmacionTexto}>Se quitará del inventario. Esta acción no se puede deshacer.</Text>
+              <View style={styles.confirmacionAcciones}>
+                <Pressable testID="cancelar-agitar" style={styles.btnCancelarEliminar} onPress={cancelarEliminacion} accessibilityRole="button" accessibilityLabel="Cancelar eliminación">
+                  <Text style={styles.btnCancelarEliminarTexto}>Cancelar</Text>
+                </Pressable>
+                <Pressable testID="confirmar-agitar" style={styles.btnConfirmarEliminar} onPress={() => confirmarEliminarEquipo(equipoSeleccionado.id)} accessibilityRole="button" accessibilityLabel="Confirmar eliminación">
+                  <Text style={styles.btnConfirmarEliminarTexto}>Sí, eliminar equipo</Text>
+                </Pressable>
+              </View>
+            </View>
+          ) : (
+            <>
+              <Text style={styles.shakeHint}>
+                {Platform.OS === 'web' ? 'Pulsa "Simular agitar"' : 'Agita el celular o pulsa "Simular agitar"'} para eliminarlo. Se pedirá confirmación.
+              </Text>
+              <View style={styles.shakeActions}>
+                <Pressable testID="quitar-seleccion" style={styles.btnCancelarEliminar} onPress={() => alternarSeleccion(equipoSeleccionado.id)} accessibilityRole="button" accessibilityLabel="Quitar selección">
+                  <Text style={styles.btnCancelarEliminarTexto}>Quitar selección</Text>
+                </Pressable>
+                <Pressable testID="simular-agitar" style={styles.btnShake} onPress={agitarParaEliminar} accessibilityRole="button" accessibilityLabel="Simular agitar el celular">
+                  <Text style={styles.btnShakeText}>Simular agitar</Text>
+                </Pressable>
+              </View>
+            </>
+          )}
+        </View>
+      ) : null}
       {/* FORMULARIO */}
-      <View style={[styles.formCard, idEditando !== null && styles.formCardEditing]}>
+      <View style={[styles.formCard, idEditando !== null && styles.formCardEditing, borradorIA && styles.formCardDraft]}>
         <View style={styles.formHeader}>
           <Text style={styles.formTitle}>
             {idEditando !== null ? 'Editar equipo' : 'Registrar nuevo equipo'}
@@ -672,6 +896,36 @@ function PantallaAdaptativa() {
           </View>
         ) : null}
 
+        {borradorIA && idEditando === null ? (
+          <View
+            testID="borrador-asistente"
+            style={styles.draftBanner}
+            accessibilityRole="alert"
+            accessibilityLiveRegion="polite"
+          >
+            <Text style={styles.draftBannerLabel}>BORRADOR DEL ASISTENTE</Text>
+            <Text style={styles.draftBannerText}>
+              Aún no se guardó. Confirma en el chat o pulsa Guardar. Puedes corregir los datos antes.
+            </Text>
+          </View>
+        ) : null}
+
+        {confirmarVaciar && idEditando === null ? (
+          <View testID="confirmar-vaciar" style={styles.vaciarCard} accessibilityRole="alert" accessibilityLiveRegion="polite">
+            <Text style={styles.shakeLabel}>AGITASTE EL CELULAR</Text>
+            <Text style={styles.shakeName}>¿Vaciar el formulario?</Text>
+            <Text style={styles.shakeHint}>Se borrarán los datos que escribiste. Todavía no se guardó nada.</Text>
+            <View style={styles.shakeActions}>
+              <Pressable testID="cancelar-vaciar" style={styles.btnCancelarEliminar} onPress={() => setConfirmarVaciar(false)} accessibilityRole="button" accessibilityLabel="Conservar los datos del formulario">
+                <Text style={styles.btnCancelarEliminarTexto}>Conservar datos</Text>
+              </Pressable>
+              <Pressable testID="confirmar-vaciar-si" style={styles.btnShake} onPress={vaciarFormulario} accessibilityRole="button" accessibilityLabel="Sí, vaciar el formulario">
+                <Text style={styles.btnShakeText}>Sí, vaciar</Text>
+              </Pressable>
+            </View>
+          </View>
+        ) : null}
+
         {aviso !== null && (
           <View
             style={[styles.aviso, aviso.tipo === 'ok' ? styles.avisoOk : styles.avisoError]}
@@ -690,6 +944,7 @@ function PantallaAdaptativa() {
         </View>
         <TextInput
           ref={nombreRef}
+          testID="campo-nombre"
           style={[styles.input, errores.nombre && styles.inputError]}
           placeholder="Ej. Portátil HP ProBook"
           placeholderTextColor="#94A3B8"
@@ -712,6 +967,7 @@ function PantallaAdaptativa() {
         </View>
         <TextInput
           ref={ubicacionRef}
+          testID="campo-ubicacion"
           style={[styles.input, errores.ubicacion && styles.inputError]}
           placeholder="Ej. Laboratorio de Sistemas"
           placeholderTextColor="#94A3B8"
@@ -733,6 +989,7 @@ function PantallaAdaptativa() {
         </View>
         <TextInput
           ref={precioRef}
+          testID="campo-precio"
           style={[styles.input, errores.precio && styles.inputError]}
           placeholder="Ej. 1250000"
           placeholderTextColor="#94A3B8"
@@ -764,6 +1021,7 @@ function PantallaAdaptativa() {
         />
 
         <Pressable
+          testID="boton-guardar"
           style={[styles.btnPrimary, idEditando !== null && styles.btnWarning]}
           onPress={guardarOActualizarEquipo}
           accessibilityRole="button"
@@ -773,6 +1031,17 @@ function PantallaAdaptativa() {
             {idEditando !== null ? 'Actualizar Registro' : 'Guardar'}
           </Text>
         </Pressable>
+
+        {idEditando === null ? (
+          <View style={styles.vaciarFila}>
+            <Text style={styles.vaciarAyuda}>
+              {Platform.OS === 'web' ? 'Con el celular, agitar vacía el formulario.' : 'Agita el celular para vaciar el formulario.'} Con un equipo seleccionado, agitar lo elimina.
+            </Text>
+            <Pressable testID="simular-vaciar" style={styles.btnVaciar} onPress={agitarParaVaciar} accessibilityRole="button" accessibilityLabel="Simular agitar para vaciar el formulario">
+              <Text style={styles.btnVaciarText}>Vaciar (simular agitar)</Text>
+            </Pressable>
+          </View>
+        ) : null}
       </View>
 
       <ScrollView
@@ -827,7 +1096,7 @@ function PantallaAdaptativa() {
             item.estado === 'En reparación' ? '#F59E0B' : '#EF4444';
 
           return (
-            <View style={[styles.itemCard, { borderLeftColor: bordeEstado, width: numColumns === 3 ? '32.3%' : numColumns === 2 ? '48.5%' : '100%' }]}>
+            <View style={[styles.itemCard, String(idSeleccionado) === String(item.id) && styles.itemCardSelected, { borderLeftColor: bordeEstado, width: numColumns === 3 ? '32.3%' : numColumns === 2 ? '48.5%' : '100%' }]}>
               <View style={styles.itemHeader}>
                 <Text style={styles.itemCode}>{item.codigo}</Text>
                 <View style={[styles.badge, { backgroundColor: bgBadge }]}>
@@ -849,6 +1118,19 @@ function PantallaAdaptativa() {
 
               <View style={styles.itemActions}>
                 <Pressable
+                  testID={`seleccionar-${item.codigo}`}
+                  style={[styles.btnSelect, String(idSeleccionado) === String(item.id) && styles.btnSelectActive]}
+                  onPress={() => alternarSeleccion(item.id)}
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: String(idSeleccionado) === String(item.id) }}
+                  accessibilityLabel={`${String(idSeleccionado) === String(item.id) ? 'Quitar selección de' : 'Seleccionar'} ${item.codigo}`}
+                  hitSlop={8}
+                >
+                  <Text style={[styles.btnSelectText, String(idSeleccionado) === String(item.id) && styles.btnSelectTextActive]}>
+                    {String(idSeleccionado) === String(item.id) ? 'Seleccionado' : 'Seleccionar'}
+                  </Text>
+                </Pressable>
+                <Pressable
                   style={styles.btnEdit}
                   onPress={() => iniciarEdicion(item)}
                   accessibilityRole="button"
@@ -869,7 +1151,7 @@ function PantallaAdaptativa() {
                 </Pressable>
               </View>
 
-              {String(idPendienteEliminar) === String(item.id) && (
+              {String(idPendienteEliminar) === String(item.id) && !(eliminarPorAgitar && String(idSeleccionado) === String(item.id)) && (
                 <View
                   style={styles.confirmacionEliminar}
                   accessibilityRole="alert"
@@ -929,7 +1211,7 @@ function PantallaAdaptativa() {
             <View style={styles.chatAvatar}><Text style={styles.chatAvatarText}>IA</Text></View>
             <View style={styles.chatHeaderCopy}>
               <Text style={styles.chatTitle}>Asistente de inventario</Text>
-              <Text style={styles.chatSubtitle}>Consulta los equipos guardados</Text>
+              <Text style={styles.chatSubtitle}>Consulta el inventario y registra equipos con órdenes</Text>
             </View>
             <Pressable
               testID="alternar-asistente-ia"
@@ -941,7 +1223,22 @@ function PantallaAdaptativa() {
               <Text style={styles.chatCloseText}>×</Text>
             </Pressable>
           </View>
-          <AsistenteIA equipos={equipos} />
+          {typeof AsistenteIA === 'function' ? (
+            <AsistenteIA
+              equipos={equipos}
+              onPrefillForm={prefillFromAsistente}
+              onPrepararRegistro={prepararRegistroDesdeAsistente}
+              onConfirmarRegistro={confirmarRegistroDesdeAsistente}
+              onCancelarRegistro={cancelarRegistroDesdeAsistente}
+              onRegistrarYGuardar={registrarDirectoDesdeAsistente}
+            />
+          ) : (
+            <View style={{ padding: 16 }}>
+              <Text style={{ color: '#B91C1C', fontWeight: '700' }}>
+                No se pudo cargar el asistente (AsistenteIA). Revisa el export en components/AsistenteIA.jsx.
+              </Text>
+            </View>
+          )}
         </View>
       ) : (
         <Pressable
@@ -1029,6 +1326,14 @@ const styles = StyleSheet.create({
     borderWidth: 2,
     backgroundColor: '#F0FDFA',
   },
+  formCardDraft: {
+    borderColor: '#F59E0B',
+    borderWidth: 2,
+    backgroundColor: '#FFFDF5',
+  },
+  draftBanner: { padding: 12, marginBottom: 12, borderRadius: 10, borderWidth: 1, borderColor: '#FCD34D', backgroundColor: '#FEF3C7' },
+  draftBannerLabel: { color: '#92400E', fontSize: 10, fontWeight: '900', letterSpacing: 0.8 },
+  draftBannerText: { color: '#78350F', fontSize: 12, lineHeight: 18, marginTop: 3 },
   formHeader: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10, gap: 8 },
   editContext: { padding: 12, marginBottom: 12, borderRadius: 10, borderWidth: 1, borderColor: '#99D7CC', backgroundColor: '#E4F7F2' },
   editContextLabel: { color: '#0F766E', fontSize: 10, fontWeight: '900', letterSpacing: 0.8 },
@@ -1152,6 +1457,23 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   btnConfirmarEliminarTexto: { color: '#FFFFFF', fontSize: 12, fontWeight: '700' },
+  itemCardSelected: { borderColor: '#F59E0B', borderWidth: 2 },
+  btnSelect: { paddingHorizontal: 12, minHeight: 44, borderRadius: 9, borderWidth: 1, borderColor: '#0F766E', backgroundColor: '#FFFFFF', alignItems: 'center', justifyContent: 'center' },
+  btnSelectActive: { backgroundColor: '#FEF3C7', borderColor: '#F59E0B' },
+  btnSelectText: { color: '#0F766E', fontSize: 12, fontWeight: '700' },
+  btnSelectTextActive: { color: '#92400E' },
+  shakeCard: { padding: 14, marginBottom: 14, borderRadius: 12, borderWidth: 1.5, borderColor: '#F59E0B', backgroundColor: '#FFFBEB' },
+  shakeLabel: { color: '#92400E', fontSize: 10, fontWeight: '900', letterSpacing: 0.8 },
+  shakeName: { color: '#78350F', fontSize: 15, fontWeight: '800', marginTop: 3 },
+  shakeHint: { color: '#78350F', fontSize: 12, lineHeight: 18, marginTop: 5 },
+  shakeActions: { flexDirection: 'row', justifyContent: 'flex-end', gap: 8, marginTop: 10 },
+  btnShake: { minHeight: 44, paddingHorizontal: 14, borderRadius: 8, backgroundColor: '#B45309', alignItems: 'center', justifyContent: 'center' },
+  btnShakeText: { color: '#FFFFFF', fontSize: 12, fontWeight: '700' },
+  vaciarCard: { padding: 14, marginBottom: 12, borderRadius: 12, borderWidth: 1.5, borderColor: '#F59E0B', backgroundColor: '#FFFBEB' },
+  vaciarFila: { marginTop: 10, gap: 8 },
+  vaciarAyuda: { color: '#64748B', fontSize: 11, lineHeight: 16 },
+  btnVaciar: { minHeight: 44, alignSelf: 'flexstart', paddingHorizontal: 14, borderRadius: 8, borderWidth: 1, borderColor: '#B45309', backgroundColor: '#FFFFFF', alignItems: 'center', justifyContent: 'center' },
+  btnVaciarText: { color: '#B45309', fontSize: 12, fontWeight: '700' },
   emptyContainer: { alignItems: 'center', marginTop: 30, width: '100%' },
   emptyText: { color: '#94A3B8', fontSize: 13 },
 });
