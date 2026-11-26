@@ -100,11 +100,9 @@ Son usuarios de demostración, no cuentas reales.
 
 ### Funciones incompletas
 
-- La exportación a CSV, Excel y PDF y el análisis de CSV tienen código en `src/services/`, pero no hay botones en la interfaz para usarlos.
-- No hay campos para ingresar responsable, número de serie, fecha de compra ni próximo mantenimiento. Por eso no se pueden programar recordatorios desde la aplicación.
 - El código QR se muestra, pero la aplicación no incluye un lector para escanearlo.
 - La detección de agitado no funciona en web; allí se usa el botón de simulación.
-- El aviso de eliminación al agitar dice que la acción no se puede deshacer, pero el equipo se puede restaurar desde la papelera.
+
 
 ### Web y PWA
 
