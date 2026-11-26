@@ -9,7 +9,10 @@ export function magnitud({ x = 0, y = 0, z = 0 }) {
 
 export function useAgitar(onAgitar, { activo = true, umbral = 1.8, lecturasMinimas = 3, ventanaMs = 800, enfriamientoMs = 1500, intervaloMs = 100 } = {}) {
   const callbackRef = useRef(onAgitar);
-  callbackRef.current = onAgitar;
+
+  useEffect(() => {
+    callbackRef.current = onAgitar;
+  }, [onAgitar]);
 
   useEffect(() => {
     if (!activo || Platform.OS === 'web') return undefined;

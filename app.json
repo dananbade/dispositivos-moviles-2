@@ -21,7 +21,23 @@
       "favicon": "./assets/logo512.png"
     },
     "plugins": [
-      "expo-status-bar"
+      "expo-status-bar",
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "Permite seleccionar fotos para identificar los equipos del inventario.",
+          "cameraPermission": "Permite tomar fotos para identificar los equipos del inventario.",
+          "microphonePermission": false
+        }
+      ],
+      "expo-sharing",
+      [
+        "expo-notifications",
+        {
+          "enableRemoteNotifications": false,
+          "defaultChannel": "mantenimiento"
+        }
+      ]
     ]
   }
 }

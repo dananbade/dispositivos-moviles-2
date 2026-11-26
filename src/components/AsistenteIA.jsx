@@ -17,11 +17,12 @@ import {
   parsearRegistro,
   buscarEnInventario,
   estimarDatosPorNombre,
+  detectarConsultaAgregada,
+  ejecutarConsultaAgregada,
 } from './modeloIA';
 
 let ExpoSpeech = null;
 try {
-  // Opcional en nativo: npx expo install expo-speech
   ExpoSpeech = require('expo-speech');
 } catch (_) {
   ExpoSpeech = null;
@@ -31,7 +32,6 @@ function dinero(valor) {
   return '$' + Number(valor).toLocaleString('es-CO') + ' COP';
 }
 
-/** Lee en voz alta un mensaje corto (español). */
 function hablar(texto) {
   const frase = String(texto || '').trim();
   if (!frase) return;
@@ -48,25 +48,19 @@ function hablar(texto) {
       if (vozEs) utterance.voice = vozEs;
       window.speechSynthesis.speak(utterance);
       return;
-    } catch (_) {
-      /* sigue al fallback */
-    }
+    } catch (_) {}
   }
 
   if (ExpoSpeech?.speak) {
     try {
       ExpoSpeech.stop?.();
       ExpoSpeech.speak(frase, { language: 'es-ES', rate: 1.0, pitch: 1.0 });
-    } catch (_) {
-      /* sin voz */
-    }
+    } catch (_) {}
   }
 }
 
 function responderPrecio(equipo) {
-  if (equipo?.precio == null || equipo.precio === '') {
-    return 'Este equipo no tiene un precio registrado.';
-  }
+  if (equipo?.precio == null || equipo.precio === '') return 'Este equipo no tiene un precio registrado.';
   if (equipo.precioTipo === 'estimado') {
     return `No hay un precio de compra confirmado. Como referencia, el valor estimado es ${dinero(equipo.precio)}.`;
   }
@@ -147,14 +141,7 @@ function obtenerReconocimientoVoz() {
   return reconocimiento;
 }
 
-/**
- * Asistente de inventario.
- * Props:
- *  - equipos: lista completa
- *  - onPrefillForm: ({ nombre, ubicacion, precio, caracteristicas }) => void
- *  - onRegistrarYGuardar: async (datos) => { ok, codigo?, nombre?, mensaje? }
- */
-function AsistenteIA({ equipos = [], onPrefillForm, onRegistrarYGuardar }) {
+function AsistenteIA({ equipos = [], onPrefillForm, onPrepararRegistro, onConfirmarRegistro, onCancelarRegistro }) {
   const [pregunta, setPregunta] = useState('');
   const [respuesta, setRespuesta] = useState('');
   const [indice, setIndice] = useState(0);
@@ -162,6 +149,9 @@ function AsistenteIA({ equipos = [], onPrefillForm, onRegistrarYGuardar }) {
   const [pendienteRegistro, setPendienteRegistro] = useState(null);
   const [escuchando, setEscuchando] = useState(false);
   const [guardando, setGuardando] = useState(false);
+  // Memoria de contexto: equipo recordado aunque cambie el índice
+  const [equipoContextoId, setEquipoContextoId] = useState(null);
+
   const reconocimientoRef = useRef(null);
   const { width } = useWindowDimensions();
   const equipo = equipos[indice % Math.max(equipos.length, 1)];
@@ -174,13 +164,18 @@ function AsistenteIA({ equipos = [], onPrefillForm, onRegistrarYGuardar }) {
   const vozDisponible = Platform.OS === 'web' && typeof window !== 'undefined'
     && !!(window.SpeechRecognition || window.webkitSpeechRecognition);
 
+  // Equipo activo: si hay contexto lo respetamos; si no, el índice.
+  const equipoActivo = (() => {
+    if (equipoContextoId != null) {
+      const porId = equipos.find((e) => String(e.id) === String(equipoContextoId));
+      if (porId) return porId;
+    }
+    return equipo;
+  })();
+
   useEffect(() => {
     return () => {
-      try {
-        reconocimientoRef.current?.stop?.();
-      } catch (_) {
-        /* ignore */
-      }
+      try { reconocimientoRef.current?.stop?.(); } catch (_) {}
     };
   }, []);
 
@@ -188,6 +183,7 @@ function AsistenteIA({ equipos = [], onPrefillForm, onRegistrarYGuardar }) {
     const nuevoIndice = equipos.findIndex((equipoDisponible) => String(equipoDisponible.id) === String(item.id));
     if (nuevoIndice < 0) return;
     setIndice(nuevoIndice);
+    setEquipoContextoId(item.id);
     setBusquedaEquipo('');
     setRespuesta('');
     setPendienteRegistro(null);
@@ -204,47 +200,50 @@ function AsistenteIA({ equipos = [], onPrefillForm, onRegistrarYGuardar }) {
     }
   }
 
-  async function completarRegistroYGuardar(datos) {
+  function prepararRegistro(datosOriginales) {
+    let datos = datosOriginales;
     if (!datos.caracteristicas && datos.nombre) {
       datos = {
         ...datos,
         caracteristicas: estimarDatosPorNombre(datos.nombre).caracteristicas || '',
       };
     }
-    setPendienteRegistro(null);
-
-    if (typeof onRegistrarYGuardar === 'function') {
-      setGuardando(true);
-      try {
-        const resultado = await onRegistrarYGuardar({
-          nombre: datos.nombre,
-          ubicacion: datos.ubicacion,
-          precio: datos.precio,
-          caracteristicas: datos.caracteristicas || '',
-        });
-        if (resultado?.ok) {
-          const precioTxt = datos.precio != null ? dinero(datos.precio) : 'sin precio';
-          const mensajeEscrito = `Guardado automáticamente.\n• ${resultado.nombre} (${resultado.codigo})\n• Ubicación: ${datos.ubicacion}\n• Precio: ${precioTxt}`;
-          setRespuesta(mensajeEscrito);
-          hablar(`Se agregó ${resultado.nombre}, código ${resultado.codigo}, en ${datos.ubicacion}.`);
-        } else {
-          setRespuesta(resultado?.mensaje || 'No se pudo guardar el equipo.');
-          aplicarPrefill(datos);
-        }
-      } catch (error) {
-        setRespuesta('Hubo un error al guardar. Revisé el formulario por si quieres guardarlo manualmente.');
-        aplicarPrefill(datos);
-      } finally {
-        setGuardando(false);
+    if (typeof onPrepararRegistro === 'function') {
+      const resultado = onPrepararRegistro(datos);
+      if (resultado?.ok === false) {
+        setRespuesta(resultado.mensaje || 'No se pudo preparar el registro.');
+        return;
       }
+    } else {
+      aplicarPrefill(datos);
+    }
+    setPendienteRegistro({ ...datos, esperando: null });
+    const precioTxt = datos.precio != null ? dinero(datos.precio) : 'sin precio';
+    setRespuesta(`Revisa el borrador antes de guardarlo:\n• ${datos.nombre}\n• Ubicación: ${datos.ubicacion}\n• Precio: ${precioTxt}`);
+  }
+
+  async function confirmarRegistro() {
+    if (!pendienteRegistro || pendienteRegistro.esperando === 'ubicacion') return;
+    if (typeof onConfirmarRegistro !== 'function') {
+      setRespuesta('El borrador está listo. Confirma el registro desde el formulario.');
       return;
     }
-
-    aplicarPrefill(datos);
-    const precioTxt = datos.precio != null ? dinero(datos.precio) : 'sin precio';
-    setRespuesta(
-      `Rellené el formulario con «${datos.nombre}» en ${datos.ubicacion} (${precioTxt}). Pulsa Guardar para confirmar.`,
-    );
+    setGuardando(true);
+    try {
+      const resultado = await onConfirmarRegistro();
+      if (!resultado?.ok) {
+        setRespuesta(resultado?.mensaje || 'No se pudo guardar el equipo. Revisa los campos e inténtalo de nuevo.');
+        return;
+      }
+      const equipoNombre = resultado.nombre || pendienteRegistro.nombre;
+      setPendienteRegistro(null);
+      setRespuesta(`Equipo guardado: ${equipoNombre} (${resultado.codigo}).`);
+      hablar(`Se agregó ${equipoNombre}, código ${resultado.codigo}, en ${pendienteRegistro.ubicacion}.`);
+    } catch (_) {
+      setRespuesta('Hubo un error al guardar. Revisa el borrador e inténtalo de nuevo.');
+    } finally {
+      setGuardando(false);
+    }
   }
 
   function procesarTexto(textoUsuario) {
@@ -255,9 +254,7 @@ function AsistenteIA({ equipos = [], onPrefillForm, onRegistrarYGuardar }) {
     }
 
     if (pendienteRegistro && pendienteRegistro.esperando === 'ubicacion') {
-      const posibleUbicacion = texto
-        .replace(/^(en|ubicacion|ubicado en|lugar)\s+/i, '')
-        .trim();
+      const posibleUbicacion = texto.replace(/^(en|ubicacion|ubicado en|lugar)\s+/i, '').trim();
       if (!posibleUbicacion || posibleUbicacion.length < 2) {
         setRespuesta('Necesito una ubicación válida. ¿En qué lugar está el equipo?');
         return;
@@ -267,20 +264,26 @@ function AsistenteIA({ equipos = [], onPrefillForm, onRegistrarYGuardar }) {
         ubicacion: posibleUbicacion.replace(/\b\w/g, (c) => c.toUpperCase()),
         esperando: null,
       };
-      completarRegistroYGuardar(datos);
+      prepararRegistro(datos);
       setPregunta('');
       return;
     }
 
     if (esOrdenRegistro(texto)) {
+      if (typeof onPrepararRegistro !== 'function' && typeof onPrefillForm !== 'function') {
+        setPendienteRegistro(null);
+        setRespuesta('Tu rol puede consultar el inventario, pero no registrar equipos con el asistente.');
+        return;
+      }
       const parseado = parsearRegistro(texto);
-
       if (!parseado.nombre) {
         setRespuesta('No identifiqué el nombre. Ej.: «Agrégame un portátil Dell en Bodega de 2.500.000».');
         setPendienteRegistro(null);
         return;
       }
-
+      setEquipoContextoId(null);
+      setIndice(0);
+      setBusquedaEquipo('');
       if (!parseado.ubicacion) {
         setPendienteRegistro({
           nombre: parseado.nombre,
@@ -295,8 +298,7 @@ function AsistenteIA({ equipos = [], onPrefillForm, onRegistrarYGuardar }) {
         setPregunta('');
         return;
       }
-
-      completarRegistroYGuardar({
+      prepararRegistro({
         nombre: parseado.nombre,
         ubicacion: parseado.ubicacion,
         precio: parseado.precio,
@@ -306,7 +308,7 @@ function AsistenteIA({ equipos = [], onPrefillForm, onRegistrarYGuardar }) {
       return;
     }
 
-    if (!equipo) {
+    if (!equipos.length) {
       setRespuesta('No hay equipos en el inventario.');
       return;
     }
@@ -317,19 +319,44 @@ function AsistenteIA({ equipos = [], onPrefillForm, onRegistrarYGuardar }) {
       return;
     }
 
+    // --- NUEVO: consultas agregadas ---
+    const consultaAgregada = detectarConsultaAgregada(texto);
+    if (consultaAgregada) {
+      const resultado = ejecutarConsultaAgregada(consultaAgregada, equipos);
+      if (resultado) {
+        setRespuesta(resultado);
+        hablar(resultado);
+        return;
+      }
+    }
+
+   
+    const textoNormalizado = normalizar(texto);
+    const esConsultaCortaReferencial = /^(y |ahora |tambien |también )?(el|su|la|los|las)?\s*(precio|valor|costo|ubicacion|estado|descripcion|caracteristicas|responsable|serie|nombre|codigo)\b/.test(textoNormalizado)
+      || /^(y |ahora )?(cuanto (vale|cuesta)|donde esta|como esta|que es)\b/.test(textoNormalizado);
+
+    const coincidenciasGlobales = buscarEnInventario(equipos, texto);
+    // Si hay UNA sola coincidencia fuerte, cambiamos el contexto a ese equipo.
+    if (coincidenciasGlobales.length === 1) {
+      const encontrado = coincidenciasGlobales[0];
+      const idx = equipos.findIndex((e) => String(e.id) === String(encontrado.id));
+      if (idx >= 0) setIndice(idx);
+      setEquipoContextoId(encontrado.id);
+    }
+
+    const equipoParaResponder = esConsultaCortaReferencial ? equipoActivo : (coincidenciasGlobales[0] || equipoActivo);
+
     const resultado = clasificar(texto);
     const intenciones = resultado.intenciones || (resultado.intencion ? [resultado.intencion] : []);
-    const respuestaNegativa = responderNegacionDeEstado(equipo, texto);
+    const respuestaNegativa = responderNegacionDeEstado(equipoParaResponder, texto);
     if (respuestaNegativa) {
       setRespuesta(respuestaNegativa);
       return;
     }
 
-    const coincidenciasGlobales = buscarEnInventario(equipos, texto);
     if (coincidenciasGlobales.length === 1 && intenciones.length === 0) {
       const encontrado = coincidenciasGlobales[0];
-      const idx = equipos.findIndex((e) => String(e.id) === String(encontrado.id));
-      if (idx >= 0) setIndice(idx);
+      setEquipoContextoId(encontrado.id);
       setRespuesta(
         `Encontré ${encontrado.nombre} (${encontrado.codigo}) en ${encontrado.ubicacion || 'ubicación no registrada'}, estado: ${encontrado.estado || '—'}. ¿Qué dato quieres?`,
       );
@@ -338,7 +365,7 @@ function AsistenteIA({ equipos = [], onPrefillForm, onRegistrarYGuardar }) {
 
     if (!intenciones.length) {
       setRespuesta(
-        'Puedes decir o escribir:\n• «Agrégame un monitor Samsung en Bodega de 850.000»\n• «¿Cuál es el precio?» (con un equipo seleccionado)',
+        'Puedes decir o escribir:\n• «Agrégame un monitor Samsung en Bodega de 850.000»\n• «¿Cuántos operativos hay?»\n• «¿Cuál es el valor total de la Bodega?»\n• «¿Cuál es el precio?» (con un equipo seleccionado)',
       );
       return;
     }
@@ -349,11 +376,11 @@ function AsistenteIA({ equipos = [], onPrefillForm, onRegistrarYGuardar }) {
       return;
     }
 
-    const respuestas = intenciones.map((intencion) => responderDato(equipo, intencion));
+    const respuestas = intenciones.map((intencion) => responderDato(equipoParaResponder, intencion));
     setRespuesta(
       respuestas.length === 1
         ? respuestas[0]
-        : `Sobre ${equipo.nombre}:\n${respuestas.join('\n')}`,
+        : `Sobre ${equipoParaResponder.nombre}:\n${respuestas.join('\n')}`,
     );
   }
 
@@ -362,34 +389,25 @@ function AsistenteIA({ equipos = [], onPrefillForm, onRegistrarYGuardar }) {
   }
 
   function detenerVoz() {
-    try {
-      reconocimientoRef.current?.stop?.();
-    } catch (_) {
-      /* ignore */
-    }
+    try { reconocimientoRef.current?.stop?.(); } catch (_) {}
     setEscuchando(false);
   }
 
   function iniciarVoz() {
-    if (escuchando) {
-      detenerVoz();
-      return;
-    }
+    if (escuchando) { detenerVoz(); return; }
     if (!vozDisponible) {
       setRespuesta(
         Platform.OS === 'web'
           ? 'Este navegador no soporta reconocimiento de voz. Usa Chrome o escribe la orden.'
-          : 'La voz funciona en la versión web (Chrome). En el celular puedes escribir la orden, por ejemplo: «Agrégame un portátil Dell en Bodega de 2.500.000».',
+          : 'La voz funciona en la versión web (Chrome). En el celular puedes escribir la orden.',
       );
       return;
     }
-
     const reconocimiento = obtenerReconocimientoVoz();
     if (!reconocimiento) {
       setRespuesta('No se pudo iniciar el micrófono. Escribe la orden.');
       return;
     }
-
     reconocimientoRef.current = reconocimiento;
     reconocimiento.onstart = () => setEscuchando(true);
     reconocimiento.onend = () => setEscuchando(false);
@@ -406,17 +424,13 @@ function AsistenteIA({ equipos = [], onPrefillForm, onRegistrarYGuardar }) {
     };
     reconocimiento.onresult = (evento) => {
       const dicho = evento?.results?.[0]?.[0]?.transcript || '';
-      if (!dicho.trim()) {
-        setRespuesta('No entendí. Intenta de nuevo.');
-        return;
-      }
+      if (!dicho.trim()) { setRespuesta('No entendí. Intenta de nuevo.'); return; }
       setPregunta(dicho.trim());
       procesarTexto(dicho.trim());
     };
-
     try {
       reconocimiento.start();
-      setRespuesta('Escuchando… di la orden, por ejemplo: «Agrégame un portátil Dell en Bodega de dos millones quinientos mil».');
+      setRespuesta('Escuchando… di la orden.');
     } catch (_) {
       setEscuchando(false);
       setRespuesta('No se pudo abrir el micrófono. Escribe la orden.');
@@ -425,12 +439,14 @@ function AsistenteIA({ equipos = [], onPrefillForm, onRegistrarYGuardar }) {
 
   function seleccionarSiguiente() {
     setIndice((valorActual) => valorActual + 1);
+    setEquipoContextoId(null);
     setRespuesta('');
     setPendienteRegistro(null);
   }
 
   function cancelarPendiente() {
     setPendienteRegistro(null);
+    onCancelarRegistro?.(pendienteRegistro?.esperando !== 'ubicacion');
     setRespuesta('Registro cancelado.');
   }
 
@@ -447,7 +463,8 @@ function AsistenteIA({ equipos = [], onPrefillForm, onRegistrarYGuardar }) {
       <View style={styles.encabezado}>
         <Text style={styles.titulo} accessibilityRole="header">¿Qué necesitas?</Text>
         <Text style={styles.introduccion}>
-          Habla o escribe. Ejemplo: «Agrégame un portátil Dell en Bodega de 2.500.000». Se guarda solo.
+          Habla o escribe. Ejemplos: «Agrégame un portátil Dell en Bodega de 2.500.000»,
+          «¿Cuántos operativos hay?», «¿Cuál es el valor total de la Bodega?».
         </Text>
       </View>
 
@@ -458,19 +475,31 @@ function AsistenteIA({ equipos = [], onPrefillForm, onRegistrarYGuardar }) {
           {pendienteRegistro.esperando === 'ubicacion' ? (
             <Text style={styles.pendienteHint}>Falta la ubicación…</Text>
           ) : null}
+          {pendienteRegistro.esperando !== 'ubicacion' ? (
+            <Pressable
+              testID="confirmar-registro-ia"
+              accessibilityRole="button"
+              style={({ pressed }) => [styles.botonConfirmar, pressed && styles.botonPresionado]}
+              onPress={confirmarRegistro}
+              disabled={guardando}
+            >
+              <Text style={styles.textoBotonConfirmar}>{guardando ? 'Guardando…' : 'Confirmar y guardar'}</Text>
+            </Pressable>
+          ) : null}
           <Pressable
             testID="cancelar-registro-ia"
             accessibilityRole="button"
             accessibilityLabel="Cancelar registro pendiente"
             style={({ pressed }) => [styles.botonSecundario, pressed && styles.botonPresionado]}
             onPress={cancelarPendiente}
+            disabled={guardando}
           >
             <Text style={styles.textoBotonSecundario}>Cancelar registro</Text>
           </Pressable>
         </View>
       ) : null}
 
-      <View style={styles.equipoCard}>
+      {!pendienteRegistro ? <View style={styles.equipoCard}>
         <Text style={styles.etiquetaBusqueda}>Buscar equipo</Text>
         <TextInput
           testID="buscar-equipo-chat"
@@ -518,13 +547,16 @@ function AsistenteIA({ equipos = [], onPrefillForm, onRegistrarYGuardar }) {
         <View style={styles.divisorEquipo} />
         <Text style={styles.etiquetaEquipo}>Equipo seleccionado</Text>
         <Text testID="equipo-seleccionado" style={styles.nombreEquipo}>
-          {equipo?.nombre ?? 'No hay equipos disponibles'}
+          {equipoActivo?.nombre ?? 'No hay equipos disponibles'}
         </Text>
-        <Text style={styles.codigoEquipo}>{equipo?.codigo ?? 'Sin código'}</Text>
-        {equipo ? (
+        <Text style={styles.codigoEquipo}>{equipoActivo?.codigo ?? 'Sin código'}</Text>
+        {equipoActivo ? (
           <View style={styles.datosEquipo}>
-            <Text style={styles.datoEquipo}>Precio {equipo.precioTipo === 'estimado' ? 'estimado' : 'registrado'}: {equipo.precio == null ? 'No registrado' : dinero(equipo.precio)}</Text>
-            <Text style={styles.datoEquipo}>Descripción: {equipo.caracteristicas?.trim() || 'No registrada'}</Text>
+            <Text style={styles.datoEquipo}>Precio {equipoActivo.precioTipo === 'estimado' ? 'estimado' : 'registrado'}: {equipoActivo.precio == null ? 'No registrado' : dinero(equipoActivo.precio)}</Text>
+            <Text style={styles.datoEquipo}>Descripción: {equipoActivo.caracteristicas?.trim() || 'No registrada'}</Text>
+            {equipoContextoId != null && String(equipoActivo?.id) === String(equipoContextoId) ? (
+              <Text style={styles.contextoActivo}>Contexto activo: recuerdo este equipo para las siguientes preguntas.</Text>
+            ) : null}
           </View>
         ) : null}
         <Pressable
@@ -537,7 +569,7 @@ function AsistenteIA({ equipos = [], onPrefillForm, onRegistrarYGuardar }) {
         >
           <Text style={styles.textoBotonSecundario}>Siguiente equipo</Text>
         </Pressable>
-      </View>
+      </View> : null}
 
       <View style={styles.consultaCard}>
         <Text style={styles.preguntaLabel}>
@@ -554,7 +586,7 @@ function AsistenteIA({ equipos = [], onPrefillForm, onRegistrarYGuardar }) {
             placeholder={
               pendienteRegistro?.esperando === 'ubicacion'
                 ? 'Ej.: Bodega'
-                : 'Ej.: Agrégame un portátil Dell en Bodega de 2.500.000'
+                : 'Ej.: ¿Cuántos laptops hay?'
             }
             placeholderTextColor="#64748B"
             accessibilityLabel="Pregunta u orden para el asistente"
@@ -588,7 +620,7 @@ function AsistenteIA({ equipos = [], onPrefillForm, onRegistrarYGuardar }) {
             disabled={guardando}
           >
             <Text style={styles.textoBotonPrincipal}>
-              {guardando ? 'Guardando…' : pendienteRegistro?.esperando === 'ubicacion' ? 'Continuar' : 'Enviar'}
+          {guardando ? 'Guardando…' : pendienteRegistro?.esperando === 'ubicacion' ? 'Continuar' : 'Enviar'}
             </Text>
           </Pressable>
         </View>
@@ -597,12 +629,11 @@ function AsistenteIA({ equipos = [], onPrefillForm, onRegistrarYGuardar }) {
       <View style={styles.resultadoCard} accessibilityRole="alert" accessibilityLiveRegion="polite">
         <Text style={styles.resultadoTitulo}>Respuesta</Text>
         <Text testID="resultado-ia" style={styles.resultadoTexto}>
-          {respuesta || 'Pulsa Mic y di la orden, o escríbela. Se guarda automáticamente.'}
+        {respuesta || 'Pulsa Mic y di la orden, o escríbela. Antes de guardar podrás revisar el borrador.'}
         </Text>
       </View>
       <Text style={styles.nota}>
-        Las órdenes de registro se guardan solas. Las consultas usan los datos del inventario.
-        {Platform.OS !== 'web' ? ' En el celular la voz está limitada; en web (Chrome) el micrófono funciona mejor.' : ''}
+        Las órdenes crean un borrador que debes confirmar. Las consultas usan los datos del inventario.
       </Text>
     </ScrollView>
   );
@@ -615,17 +646,12 @@ const styles = StyleSheet.create({
   encabezado: { gap: 6 },
   titulo: { fontSize: 24, fontWeight: '800', color: '#0F172A' },
   introduccion: { color: '#475569', fontSize: 14, lineHeight: 21 },
-  pendienteCard: {
-    backgroundColor: '#ECFDF5',
-    borderWidth: 1,
-    borderColor: '#A7F3D0',
-    borderRadius: 12,
-    padding: 14,
-    gap: 8,
-  },
+  pendienteCard: { backgroundColor: '#ECFDF5', borderWidth: 1, borderColor: '#A7F3D0', borderRadius: 12, padding: 14, gap: 8 },
   pendienteTitulo: { color: '#065F46', fontSize: 13, fontWeight: '800', textTransform: 'uppercase' },
   pendienteTexto: { color: '#134E4A', fontSize: 14, lineHeight: 20 },
   pendienteHint: { color: '#0F766E', fontSize: 13, fontWeight: '600' },
+  botonConfirmar: { minHeight: 44, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 14, borderRadius: 9, backgroundColor: '#0F766E' },
+  textoBotonConfirmar: { color: '#FFFFFF', fontSize: 13, fontWeight: '800' },
   equipoCard: { backgroundColor: '#FFFFFF', borderWidth: 1, borderColor: '#CBD5E1', borderRadius: 12, padding: 16, gap: 6 },
   etiquetaBusqueda: { color: '#1E293B', fontSize: 13, fontWeight: '700', marginBottom: 2 },
   entradaSelector: { minHeight: 46, borderWidth: 1, borderColor: '#94A3B8', borderRadius: 9, paddingHorizontal: 12, paddingVertical: 10, backgroundColor: '#FFFFFF', color: '#0F172A', fontSize: 14 },
@@ -644,6 +670,7 @@ const styles = StyleSheet.create({
   codigoEquipo: { color: '#475569', fontSize: 13, marginBottom: 4 },
   datosEquipo: { gap: 5, marginBottom: 8 },
   datoEquipo: { color: '#334155', fontSize: 13, lineHeight: 19 },
+  contextoActivo: { color: '#0F766E', fontSize: 11, fontStyle: 'italic', marginTop: 4 },
   consultaCard: { backgroundColor: '#FFFFFF', borderWidth: 1, borderColor: '#CBD5E1', borderRadius: 12, padding: 16, gap: 10 },
   preguntaLabel: { color: '#1E293B', fontSize: 14, fontWeight: '700' },
   formulario: { gap: 10 },

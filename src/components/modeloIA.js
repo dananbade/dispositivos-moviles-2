@@ -44,18 +44,13 @@ export function clasificar(pregunta) {
   };
 }
 
-/** Detecta si el mensaje es una orden de registro/alta de equipo. */
+
 export function esOrdenRegistro(texto = '') {
   const t = normalizar(texto);
   return VERBOS_REGISTRO.some((v) => t.includes(normalizar(v)));
 }
 
-/**
- * Extrae nombre, ubicación y precio de órdenes del tipo:
- * "Registra un portátil Dell en Bodega de 2.500.000"
- * "Agrega laptop HP en Almacén 2 por 1800000"
- * "Registra un monitor Samsung de 850.000"
- */
+
 export function parsearRegistro(textoOriginal = '') {
   const original = String(textoOriginal).trim();
   if (!original) {
@@ -72,23 +67,20 @@ export function parsearRegistro(textoOriginal = '') {
     return { esRegistro: false, nombre: '', ubicacion: '', precio: null, caracteristicas: '', faltantes: [] };
   }
 
-  // Quitar el verbo inicial y artículos (artículos solo como palabra completa)
   let resto = t
-    .replace(
-      /^(registra(?:me|lo|la)?|agrega(?:me)?|añade|anade|crea(?:me)?|ingresa(?:me)?|guarda(?:me)?|dar?\s+de\s+alta|alta\s+de)\b\s*(?:\b(?:un|una|el|la|los|las)\b\s+)?/i,
-      '',
-    )
+    .replace(/^(reg[ií]stra(?:me|lo|la)?|agrega(?:me)?|agr[eé]game|a[nñ]ade(?:me)?|a[nñ]ademe|crea(?:me)?|cr[eé]ame|ingresa(?:me)?|guarda(?:me)?|da\s+de\s+alta|dar\s+de\s+alta|alta\s+de|ponme|mete)\b\s*/i, '')
+    .replace(/^(?:un|una|el|la|los|las)\b\s*/i, '')
     .replace(/^(nuevo\s+equipo|nueva\s+entrada)\s*/i, '')
     .trim();
 
-  // Precio: varios formatos (2.500.000 | 2,500,000 | 2500000 | de 2.500.000 | por 2500000 COP)
   let precio = null;
-  const precioMatch = resto.match(
-    /(?:\b(?:de|por|precio|vale|cuesta|a)\s*)?(\d{1,3}(?:[.\s]\d{3})+(?:,\d+)?|\d+(?:[.,]\d+)?)\s*(?:cop|pesos|\$)?\s*$/i,
-  );
+  // Busca primero precios con una palabra introductoria o moneda; permite
+  // que después del importe haya detalles como «color negro».
+  const patronPrecio = /(?:\b(?:de|por|precio|costo|coste|vale|cuesta|a)\s*\$?\s*|\$\s*)(\d{1,3}(?:[.\s,]\d{3})+(?:[.,]\d+)?|\d+(?:[.,]\d+)?)\s*(?:cop|pesos|\$)?/i;
+  const patronPrecioAgrupado = /\b(\d{1,3}(?:[.\s,]\d{3})+(?:[.,]\d+)?)\s*(?:cop|pesos|\$)?/i;
+  const precioMatch = resto.match(patronPrecio) || resto.match(patronPrecioAgrupado);
   if (precioMatch) {
     const raw = precioMatch[1].replace(/\s/g, '');
-    // 2.500.000 o 2.500.000,50 → quitar puntos de miles
     if (/^\d{1,3}(\.\d{3})+(,\d+)?$/.test(raw)) {
       precio = Number(raw.replace(/\./g, '').replace(',', '.'));
     } else if (/^\d{1,3}(,\d{3})+(\.\d+)?$/.test(raw)) {
@@ -97,32 +89,35 @@ export function parsearRegistro(textoOriginal = '') {
       precio = Number(raw.replace(',', '.'));
     }
     if (!Number.isFinite(precio) || precio < 0) precio = null;
-    resto = resto.slice(0, precioMatch.index).trim();
+    resto = `${resto.slice(0, precioMatch.index)} ${resto.slice(precioMatch.index + precioMatch[0].length)}`.replace(/\s+/g, ' ').trim();
   }
 
-  // Características opcionales antes de ubicación: "con 16GB RAM" / "características: ..."
   let caracteristicas = '';
-  const conMatch = resto.match(/\b(?:con|caracteristicas?|descripcion)\s*[:\-]?\s+(.+)$/i);
-  if (conMatch) {
-    caracteristicas = conMatch[1].trim().replace(/[.,;]+$/, '').trim();
-    resto = resto.slice(0, conMatch.index).trim();
-  }
-
-  // Ubicación: "en X"
   let ubicacion = '';
-  const ubiMatch = resto.match(/\ben\s+(.+)$/i);
-  if (ubiMatch) {
-    ubicacion = ubiMatch[1]
-      .trim()
-      .replace(/[.,;]+$/, '')
-      .trim()
-      .split(/\s+/)
-      .map((p) => (p ? p.charAt(0).toUpperCase() + p.slice(1) : ''))
-      .join(' ');
-    resto = resto.slice(0, ubiMatch.index).trim();
+  const ubicacionMatch = /\ben\s+/i.exec(resto);
+  const antesUbicacion = ubicacionMatch ? resto.slice(0, ubicacionMatch.index).trim() : resto;
+  const despuesUbicacion = ubicacionMatch ? resto.slice(ubicacionMatch.index + ubicacionMatch[0].length).trim() : '';
+  const patronCaracteristicas = /\b(con|caracteristicas?|descripcion|color)\s*[:\-]?\s+(.+)$/i;
+  const caracteristicasAntes = antesUbicacion.match(patronCaracteristicas);
+  const caracteristicasDespues = despuesUbicacion.match(patronCaracteristicas);
+
+  if (caracteristicasAntes) {
+    const nombreAntes = antesUbicacion.slice(0, caracteristicasAntes.index).trim();
+    caracteristicas = `${caracteristicasAntes[1].toLowerCase() === 'color' ? 'Color ' : ''}${caracteristicasAntes[2]}`.trim();
+    resto = nombreAntes;
+  } else if (caracteristicasDespues) {
+    ubicacion = despuesUbicacion.slice(0, caracteristicasDespues.index).trim();
+    caracteristicas = `${caracteristicasDespues[1].toLowerCase() === 'color' ? 'Color ' : ''}${caracteristicasDespues[2]}`.trim();
+    resto = antesUbicacion;
+  } else {
+    resto = antesUbicacion;
+    if (ubicacionMatch) ubicacion = despuesUbicacion;
   }
 
-  // Nombre: lo que queda
+  caracteristicas = caracteristicas.replace(/[.,;]+$/, '').trim();
+  ubicacion = ubicacion.replace(/[.,;]+$/, '').trim().split(/\s+/)
+    .map((p) => (p ? p.charAt(0).toUpperCase() + p.slice(1) : '')).join(' ');
+
   let nombre = resto
     .replace(/^(un|una|el|la)\s+/i, '')
     .replace(/[.,;]+$/, '')
@@ -135,7 +130,6 @@ export function parsearRegistro(textoOriginal = '') {
       .join(' ');
   }
 
-  // Si no vinieron características en la orden, estimar por nombre
   if (!caracteristicas && nombre) {
     caracteristicas = estimarDatosPorNombre(nombre).caracteristicas || '';
   }
@@ -172,21 +166,200 @@ export function estimarDatosPorNombre(nombre = '') {
   if (n.includes('escaner') || n.includes('escanner')) return { precio: 750000, caracteristicas: 'Escáner de documentos; resolución y velocidad por confirmar.' };
   if (n.includes('proyector')) return { precio: 2200000, caracteristicas: 'Proyector; resolución, brillo y conectividad por confirmar.' };
   if (n.includes('tablet')) return { precio: 1000000, caracteristicas: 'Tableta; tamaño de pantalla, memoria y conectividad por confirmar.' };
-  if (n.includes('camara') || n.includes('cámara')) return { precio: 450000, caracteristicas: 'Cámara IP; resolución, lente y conectividad por confirmar.' };
-  if (n.includes('router')) return { precio: 800000, caracteristicas: 'Router de red; puertos, Wi‑Fi y rendimiento por confirmar.' };
-  if (n.includes('telefono') || n.includes('teléfono')) return { precio: 350000, caracteristicas: 'Teléfono IP; modelo y funciones por confirmar.' };
+  if (n.includes('camara')) return { precio: 450000, caracteristicas: 'Cámara IP; resolución, lente y conectividad por confirmar.' };
+  if (n.includes('router')) return { precio: 800000, caracteristicas: 'Router de red; puertos, Wi-Fi y rendimiento por confirmar.' };
+  if (n.includes('telefono')) return { precio: 350000, caracteristicas: 'Teléfono IP; modelo y funciones por confirmar.' };
   if (n.includes('disco duro') || n.includes('disco externo')) return { precio: 280000, caracteristicas: 'Almacenamiento externo; capacidad e interfaz por confirmar.' };
   if (n.includes('webcam')) return { precio: 250000, caracteristicas: 'Webcam; resolución, micrófono y conexión por confirmar.' };
   return { precio: null, caracteristicas: 'Especificaciones técnicas por confirmar.' };
 }
 
-/**
- * Busca equipos en todo el inventario por texto libre (nombre o código).
- */
+
+export function distanciaLevenshtein(a = '', b = '') {
+  const s = String(a);
+  const t = String(b);
+  if (s === t) return 0;
+  if (!s.length) return t.length;
+  if (!t.length) return s.length;
+
+  const dp = new Array(t.length + 1);
+  for (let j = 0; j <= t.length; j++) dp[j] = j;
+
+  for (let i = 1; i <= s.length; i++) {
+    let anterior = dp[0];
+    dp[0] = i;
+    for (let j = 1; j <= t.length; j++) {
+      const temp = dp[j];
+      const costo = s[i - 1] === t[j - 1] ? 0 : 1;
+      dp[j] = Math.min(dp[j] + 1, dp[j - 1] + 1, anterior + costo);
+      anterior = temp;
+    }
+  }
+  return dp[t.length];
+}
+
+
+export function puntuarEquipo(equipo = {}, consultaOriginal = '') {
+  const consulta = normalizar(consultaOriginal);
+  if (!consulta) return 0;
+
+  const campos = {
+    codigo: normalizar(equipo.codigo || ''),
+    nombre: normalizar(equipo.nombre || ''),
+    ubicacion: normalizar(equipo.ubicacion || ''),
+    estado: normalizar(equipo.estado || ''),
+    caracteristicas: normalizar(equipo.caracteristicas || ''),
+  };
+
+  const palabrasConsulta = consulta.split(' ').filter(Boolean);
+  let puntajeTotal = 0;
+
+  // Bonus por coincidencia literal en campos clave
+  if (campos.codigo === consulta) puntajeTotal += 100;
+  if (campos.codigo.includes(consulta)) puntajeTotal += 60;
+  if (campos.nombre === consulta) puntajeTotal += 80;
+  if (campos.nombre.includes(consulta)) puntajeTotal += 40;
+  if (campos.ubicacion.includes(consulta)) puntajeTotal += 25;
+  if (campos.estado.includes(consulta)) puntajeTotal += 30;
+  if (campos.caracteristicas.includes(consulta)) puntajeTotal += 15;
+
+  // Coincidencia por palabra con tolerancia (fuzzy)
+  const todasLasPalabras = `${campos.nombre} ${campos.ubicacion} ${campos.estado} ${campos.caracteristicas}`;
+  const palabrasCampo = todasLasPalabras.split(' ').filter(Boolean);
+
+  palabrasConsulta.forEach((palabra) => {
+    if (palabra.length < 3) return;
+    let mejor = 0;
+    palabrasCampo.forEach((pc) => {
+      if (pc === palabra) {
+        mejor = Math.max(mejor, 30);
+      } else if (pc.startsWith(palabra) || palabra.startsWith(pc)) {
+        mejor = Math.max(mejor, 20);
+      } else if (palabra.length >= 4) {
+        const dist = distanciaLevenshtein(palabra, pc);
+        const tolerancia = palabra.length >= 6 ? 2 : 1;
+        if (dist <= tolerancia) mejor = Math.max(mejor, 15 - dist * 3);
+      }
+    });
+    puntajeTotal += mejor;
+  });
+
+  return puntajeTotal;
+}
+
+
 export function buscarEnInventario(equipos = [], consulta = '') {
   const q = normalizar(consulta);
   if (!q) return [];
-  return equipos.filter((item) =>
-    normalizar(`${item.codigo || ''} ${item.nombre || ''} ${item.ubicacion || ''}`).includes(q),
-  );
+
+  const puntuados = equipos
+    .map((item) => ({ item, puntaje: puntuarEquipo(item, consulta) }))
+    .filter(({ puntaje }) => puntaje > 0)
+    .sort((a, b) => b.puntaje - a.puntaje);
+
+  return puntuados.map(({ item }) => item);
+}
+
+
+export function detectarConsultaAgregada(pregunta = '') {
+  const texto = normalizar(pregunta);
+  if (!texto) return null;
+
+  const pideCantidad = /\b(cuantos|cuantas|numero|cantidad)\b/.test(texto);
+  const pideValor = /\b(valor|vale|precio|costo|cuanto dinero|cuanto valen|cuanto cuesta)\b/.test(texto)
+    && /\b(total|todo|todos|inventario|conjunto|suma)\b/.test(texto);
+  const pideListado = /\b(que|cuales|mostrar|muestra|lista|dime)\b/.test(texto)
+    && /\b(estan|esta|hay|tienen|tiene)\b/.test(texto);
+
+  // Estado
+  const estadoMap = [
+    { clave: 'Operativo', patrones: ['operativo', 'operativos', 'operativa', 'operativas', 'funcionando', 'funciona'] },
+    { clave: 'En reparación', patrones: ['reparacion', 'reparando', 'taller', 'averiado', 'averiados', 'danado', 'danados'] },
+    { clave: 'Dado de baja', patrones: ['baja', 'descartado', 'descartados', 'retirado', 'retirados', 'obsoleto', 'obsoletos'] },
+  ];
+  let estado = null;
+  for (const { clave, patrones } of estadoMap) {
+    if (patrones.some((p) => texto.includes(p))) { estado = clave; break; }
+  }
+
+  // Ubicación
+  const ubisConocidas = [
+    'bodega', 'almacen', 'recepcion', 'gerencia', 'contabilidad', 'auditorio', 'cafeteria',
+    'mantenimiento', 'ventas', 'sala de servidores', 'sala de juntas', 'laboratorio de sistemas',
+    'recursos humanos', 'soporte tecnico', 'mesa de ayuda', 'oficina admin', 'archivo general',
+  ];
+  let ubicacion = null;
+  for (const u of ubisConocidas) {
+    if (texto.includes(u)) { ubicacion = u; break; }
+  }
+
+  // Tipo de equipo
+  const tiposEquipo = ['laptop', 'portatil', 'monitor', 'impresora', 'servidor', 'router', 'switch', 'ups', 'tablet', 'camara', 'escaner', 'proyector', 'teclado', 'mouse', 'webcam', 'telefono', 'access point', 'firewall', 'disco duro'];
+  let tipo = null;
+  for (const t of tiposEquipo) {
+    if (texto.includes(t)) { tipo = t; break; }
+  }
+
+  if (pideValor) {
+    if (ubicacion) return { tipo: 'valor_ubicacion', ubicacion };
+    if (estado) return { tipo: 'valor_estado', estado };
+    return { tipo: 'valor_total' };
+  }
+
+  if (pideCantidad || pideListado) {
+    if (ubicacion) return { tipo: 'total_ubicacion', ubicacion };
+    if (estado) return { tipo: 'total_estado', estado };
+    if (tipo) return { tipo: 'cuantos_tipo', categoria: tipo };
+    return { tipo: 'total_general' };
+  }
+
+  return null;
+}
+
+/**
+ * Ejecuta una consulta agregada sobre la lista de equipos.
+ * Devuelve un texto listo para mostrar al usuario, o null si no aplica.
+ */
+export function ejecutarConsultaAgregada(consulta, equipos = []) {
+  if (!consulta) return null;
+  const total = equipos.length;
+  const dinero = (v) => '$' + Number(v || 0).toLocaleString('es-CO') + ' COP';
+
+  if (consulta.tipo === 'total_general') {
+    return `Hay ${total} equipos en el inventario.`;
+  }
+
+  if (consulta.tipo === 'total_estado') {
+    const filtrados = equipos.filter((e) => e.estado === consulta.estado);
+    return `Hay ${filtrados.length} equipos con estado "${consulta.estado}".`;
+  }
+
+  if (consulta.tipo === 'total_ubicacion') {
+    const filtrados = equipos.filter((e) => normalizar(e.ubicacion) === normalizar(consulta.ubicacion));
+    return `Hay ${filtrados.length} equipos en "${consulta.ubicacion}".`;
+  }
+
+  if (consulta.tipo === 'cuantos_tipo') {
+    const filtrados = equipos.filter((e) => normalizar(e.nombre).includes(normalizar(consulta.categoria)));
+    return `Hay ${filtrados.length} equipos que coinciden con "${consulta.categoria}".`;
+  }
+
+  if (consulta.tipo === 'valor_total') {
+    const valor = equipos.reduce((acc, e) => acc + (Number(e.precio) || 0), 0);
+    return `El valor total del inventario es ${dinero(valor)} (${total} equipos).`;
+  }
+
+  if (consulta.tipo === 'valor_estado') {
+    const filtrados = equipos.filter((e) => e.estado === consulta.estado);
+    const valor = filtrados.reduce((acc, e) => acc + (Number(e.precio) || 0), 0);
+    return `El valor total de los equipos en estado "${consulta.estado}" es ${dinero(valor)} (${filtrados.length} equipos).`;
+  }
+
+  if (consulta.tipo === 'valor_ubicacion') {
+    const filtrados = equipos.filter((e) => normalizar(e.ubicacion) === normalizar(consulta.ubicacion));
+    const valor = filtrados.reduce((acc, e) => acc + (Number(e.precio) || 0), 0);
+    return `El valor total de "${consulta.ubicacion}" es ${dinero(valor)} (${filtrados.length} equipos).`;
+  }
+
+  return null;
 }
